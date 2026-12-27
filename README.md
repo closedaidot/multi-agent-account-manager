@@ -124,6 +124,8 @@
 
 ## 工作台扩展
 
+查看[插件体系现状与路线图](docs/plugin-roadmap.md)，了解 DAP 协议插件和工作台扩展已支持的功能、运行限制、Pro 分层建议及后续验收计划。
+
 打开「插件中心 → 工作台扩展」，试用[片段架](examples/snippet-shelf)或导入本地扩展。片段架可以从消息收藏内容，在独立侧栏页整理，再选取片段加入聊天草稿。桌面端按 Ctrl + K 或 ⌘ + K 搜索命令。查看[开发指南](docs/workbench-extensions.md)、[写作台](examples/writing-desk)、[消息统计](examples/message-lab)和[消息翻译](examples/chat-translator)。
 
 在同一页面点击「试用示例 · 工作日志」，体验 React 编辑、Vue 归档、定时备份和笔记写入确认。查看[示例源码](examples/studio)和[独立页面、宿主 API、任务与权限指南](docs/workbench-platform.md)。
