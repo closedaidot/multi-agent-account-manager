@@ -126,6 +126,8 @@ Download from [GitHub Releases](https://github.com/ldjx7/multi-agent-account-man
 
 Open **Plugin center → Workbench extensions** to try [Snippet shelf](examples/snippet-shelf) or import a local extension. Save chat messages, organize them in a sidebar page, and preview snippets in a draft before applying them. Press Ctrl + K or ⌘ + K on desktop to find commands. See the [development guide (Chinese)](docs/workbench-extensions.md), [TypeScript definitions](extension-sdk/index.d.ts), and [examples](examples).
 
+Try the [work journal example](examples/studio) to edit in React, browse snapshots in Vue, schedule backups and review a note before saving it. See the [guide to pages, host APIs, tasks and permissions (Chinese)](docs/workbench-platform.md).
+
 ## Local Development
 
 Requirements: Node.js 22+, Rust 1.85+, Go 1.25+ (mobile sing-box), Android SDK/NDK 26+, macOS + Xcode (iOS).

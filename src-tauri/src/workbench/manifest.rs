@@ -5,6 +5,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::preflight;
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebApp {
+    pub js: String,
+    #[serde(default)]
+    pub css: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub interval_seconds: Option<u32>,
+    #[serde(default)]
+    pub events: BTreeSet<Event>,
+}
+
 pub type Data = BTreeMap<String, Value>;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -12,6 +30,8 @@ pub type Data = BTreeMap<String, Value>;
 pub struct Package {
     pub manifest: Manifest,
     pub code: String,
+    #[serde(default, rename = "webApps")]
+    pub web_apps: BTreeMap<String, WebApp>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -29,6 +49,8 @@ pub struct Manifest {
     pub activation_events: BTreeSet<Event>,
     #[serde(default)]
     pub imports: BTreeSet<String>,
+    #[serde(default)]
+    pub http_origins: BTreeSet<String>,
     pub contributes: Contributions,
 }
 
@@ -54,6 +76,42 @@ pub enum Permission {
     Webview,
     #[serde(rename = "storage")]
     Storage,
+    #[serde(rename = "accounts.read")]
+    Accounts,
+    #[serde(rename = "accounts.switch")]
+    Switch,
+    #[serde(rename = "sessions.read")]
+    Sessions,
+    #[serde(rename = "sessions.switch")]
+    Topic,
+    #[serde(rename = "messages.read")]
+    Messages,
+    #[serde(rename = "messages.send")]
+    Send,
+    #[serde(rename = "groups.read")]
+    Groups,
+    #[serde(rename = "groups.manage")]
+    ManageGroups,
+    #[serde(rename = "notes.read")]
+    Notes,
+    #[serde(rename = "notes.write")]
+    SaveNote,
+    #[serde(rename = "workflows.read")]
+    Workflow,
+    #[serde(rename = "workflows.write")]
+    SetWorkflow,
+    #[serde(rename = "net.http")]
+    Http,
+    #[serde(rename = "files.read")]
+    ReadFiles,
+    #[serde(rename = "files.write")]
+    WriteFiles,
+    #[serde(rename = "database")]
+    Database,
+    #[serde(rename = "tasks.background")]
+    Tasks,
+    #[serde(rename = "window.webApp")]
+    App,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -71,6 +129,8 @@ pub struct Contributions {
     #[serde(default)]
     pub commands: Vec<Command>,
     #[serde(default)]
+    pub tasks: Vec<Task>,
+    #[serde(default)]
     pub configuration: Vec<Setting>,
 }
 
@@ -81,6 +141,7 @@ pub enum Menu {
     ChatMessage,
     Sidebar,
     View,
+    WebApp,
     Composer,
     StatusBar,
     Tool,
@@ -169,9 +230,37 @@ impl Manifest {
             return Err("跨扩展命令需要 commands.call 权限和 1 至 32 个有效的 imports 命令".into());
         }
         let contributions = &self.contributes;
+        if self.http_origins.is_empty() == self.permissions.contains(&Permission::Http)
+            || self.http_origins.len() > 12
+            || self
+                .http_origins
+                .iter()
+                .any(|o| !super::resources::valid_origin(o))
+        {
+            return Err(
+                "net.http 需要 1 至 12 个明确的 HTTPS 来源，例如 https://example.org".into(),
+            );
+        }
+        let mut task_ids = BTreeSet::new();
+        if contributions.tasks.len() > 8
+            || contributions.tasks.is_empty() == self.permissions.contains(&Permission::Tasks)
+            || contributions.tasks.iter().any(|task| {
+                !token(&task.id)
+                    || !label(&task.title)
+                    || !task_ids.insert(&task.id)
+                    || task
+                        .interval_seconds
+                        .is_some_and(|n| !(10..=604800).contains(&n))
+                    || !task.events.is_subset(&self.activation_events)
+            })
+        {
+            return Err("后台任务需要 tasks.background 权限、唯一 ID、10 秒至 7 天的可选周期和已授权事件，最多 8 项".into());
+        }
         if contributions.commands.len() > 32
             || contributions.configuration.len() > 16
-            || contributions.commands.is_empty() && self.activation_events.is_empty()
+            || contributions.commands.is_empty()
+                && contributions.tasks.is_empty()
+                && self.activation_events.is_empty()
         {
             return Err("需要声明命令或激活事件，最多 32 个命令和 16 项设置".into());
         }
@@ -190,6 +279,9 @@ impl Manifest {
             if c.menu == Menu::ChatMessage && !self.permissions.contains(&Permission::Selected) {
                 return Err("消息菜单需要 chat.readSelectedMessage 权限".into());
             }
+            if c.menu == Menu::WebApp && !self.permissions.contains(&Permission::App) {
+                return Err("独立页面需要 window.webApp 权限".into());
+            }
             if c.menu == Menu::View && !self.permissions.contains(&Permission::Webview) {
                 return Err("工作台页面需要 window.webview 权限".into());
             }
@@ -198,7 +290,10 @@ impl Manifest {
             }
             if c.export_to.len() > 32
                 || !c.export_to.is_empty()
-                    && matches!(c.menu, Menu::ChatMessage | Menu::Composer | Menu::View)
+                    && matches!(
+                        c.menu,
+                        Menu::ChatMessage | Menu::Composer | Menu::View | Menu::WebApp
+                    )
                 || c.export_to
                     .iter()
                     .any(|id| !extension_id(id) || id == &self.id)
@@ -247,12 +342,37 @@ impl Manifest {
 }
 
 impl Package {
+    pub fn validate(&self) -> Result<(), String> {
+        self.manifest.validate()?;
+        let mut names = self
+            .manifest
+            .contributes
+            .commands
+            .iter()
+            .filter(|c| c.menu == Menu::WebApp)
+            .map(|c| &c.command)
+            .collect::<Vec<_>>();
+        names.sort();
+        if names.len() > 4
+            || names != self.web_apps.keys().collect::<Vec<_>>()
+            || self
+                .web_apps
+                .values()
+                .any(|a| a.js.trim().is_empty() || a.js.len() + a.css.len() > 1536 * 1024)
+        {
+            return Err("页面资源与清单不一致，最多 4 个页面，单页不得超过 1.5 MiB".into());
+        }
+        Ok(())
+    }
     pub fn parse(raw: &str) -> Result<(Self, String), String> {
-        if raw.len() > 256 * 1024 {
-            return Err("扩展包超过 256 KiB".into());
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err("扩展包超过 2 MiB".into());
         }
         let pkg: Self = serde_json::from_str(raw).map_err(|e| format!("扩展包格式错误：{e}"))?;
-        pkg.manifest.validate()?;
+        pkg.validate()?;
+        if pkg.web_apps.is_empty() && raw.len() > 256 * 1024 {
+            return Err("普通扩展包超过 256 KiB".into());
+        }
         // Preflight compiles only. Never run top-level extension code before consent.
         preflight(&pkg.script())?;
         Ok((pkg, format!("{:x}", Sha256::digest(raw.as_bytes()))))
@@ -261,7 +381,13 @@ impl Package {
     pub fn script(&self) -> String {
         format!(
             "{}\n(function(require, module, exports) {{\n{}\n}});",
-            include_str!("bootstrap.js"),
+            // Keep the original 120 KiB guest budget as the SDK grows.
+            include_str!("bootstrap.js")
+                .lines()
+                .map(str::trim_start)
+                .filter(|line| !line.is_empty() && !line.starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n"),
             self.code
         )
     }

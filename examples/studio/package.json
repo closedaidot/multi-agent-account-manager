@@ -1,0 +1,32 @@
+{
+  "name": "studio",
+  "private": true,
+  "version": "1.0.0",
+  "main": "src/extension.ts",
+  "dependencies": {
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "vue": "3.5.30"
+  },
+  "webApps": {
+    "sample.studio.board": "ui/board.jsx",
+    "sample.studio.archive": "ui/archive.js"
+  },
+  "diehao": {
+    "schema": "diehao.extension/1",
+    "id": "sample.studio",
+    "name": "工作日志",
+    "description": "React 记录工作，Vue 查看归档。每分钟自动保存快照，也可手动创建叠号笔记。",
+    "permissions": ["window.webApp", "tasks.background", "files.read", "files.write", "database", "notes.write"],
+    "contributes": {
+      "commands": [
+        { "command": "sample.studio.board", "title": "日志", "menu": "webApp" },
+        { "command": "sample.studio.archive", "title": "归档", "menu": "webApp" },
+        { "command": "sample.studio.publish", "title": "将日志保存到笔记", "menu": "commandPalette" }
+      ],
+      "tasks": [
+        { "id": "backup", "title": "保存最新日志快照", "intervalSeconds": 60 }
+      ]
+    }
+  }
+}

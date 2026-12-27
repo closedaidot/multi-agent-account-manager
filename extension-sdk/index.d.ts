@@ -36,8 +36,58 @@ declare module "diehao" {
     function onDidReceiveMessage(handler: (message: ReceivedMessage) => Result<void>): Disposable;
     function onDidSendMessage(handler: (message: SentMessage) => Result<void>): Disposable;
   }
+  export type AccountKey = {providerId: string; uuid: string};
+  export type Conversation = {scope:"direct"; account:AccountKey; topicId?:string} | {scope:"group"; groupId:string};
+  export type Note = {id?:string; title:string; text:string; tags?:string[]; pinned?:boolean};
+  export type Workflow = {groupId:string; mode:"parallel"|"review"|"a2a_relay"|"commander"; maxHops:number; commander?:AccountKey|null};
   export namespace accounts {
+    function list(): Promise<Array<AccountKey & {alias:string; active:boolean}>>;
+    function switchTo(account:AccountKey): Promise<void>;
     function onDidChangeActiveAccount(handler: (account: AccountChange) => Result<void>): Disposable;
+  }
+  export namespace sessions {
+    function list(): Promise<Array<{account:AccountKey; activeTopicId:string|null; title:string|null; archived:{id:string;title:string}[]}>>;
+    function switchTopic(account:AccountKey, topicId:string): Promise<void>;
+  }
+  export namespace messages {
+    /** Newest first. The default is 10, maximum 50 per request. */
+    function list(conversation:Conversation, page?:{offset?:number; limit?:number}): Promise<Array<{id:string;role:string;text:string;createdAtMs:number}>>;
+    /** Sends only to the active direct topic or the specified group after review. */
+    function send(conversation:Conversation,text:string): Promise<void>;
+  }
+  export namespace groups {
+    function list(): Promise<Array<{id:string;name:string;members:AccountKey[];active:boolean}>>;
+    function open(groupId:string): Promise<void>;
+    function create(name:string,members:AccountKey[]):Promise<string|null>;
+  }
+  export namespace notes {
+    function list():Promise<Array<{id:string;title:string;pinned:boolean;updatedAtMs:number}>>;
+    function read(id:string):Promise<Required<Note> & {updatedAtMs:number}>;
+    function save(note:Note):Promise<string>;
+  }
+  export namespace workflows {
+    function get(groupId:string):Promise<Workflow>;
+    function update(settings:Workflow):Promise<void>;
+  }
+  export namespace http {
+    function request(options:{url:string;method?:"GET"|"POST";body?:string;contentType?:"application/json"|"text/plain"|"application/x-www-form-urlencoded"}):Promise<{status:number;text:string}>;
+  }
+  export namespace files {
+    function list():Promise<string[]>;
+    function readText(name:string):Promise<string>;
+    function writeText(name:string,text:string):Promise<void>;
+    function remove(name:string):Promise<void>;
+  }
+  export namespace database {
+    function get<T extends Json=Json>(collection:string,key:string):Promise<T|null>;
+    function put(collection:string,key:string,value:Json):Promise<void>;
+    function remove(collection:string,key:string):Promise<boolean>;
+    function scan<T extends Json=Json>(collection:string,page?:{after?:string;limit?:number}):Promise<Array<{key:string;value:T}>>;
+  }
+  export namespace tasks {
+    function registerTask(id:string,handler:(context:{trigger:"manual"|"timer"|"onStartupFinished"|"onDidSendMessage"|"onDidReceiveMessage"|"onDidChangeActiveAccount";payload:Json})=>Result<void|Json>):Disposable;
+    function schedule(id:string,delaySeconds:number):Promise<void>;
+    function cancel(id:string):Promise<void>;
   }
   export namespace configuration {
     function get<T extends string | number | boolean>(key: string): T | undefined;
@@ -62,6 +112,7 @@ declare module "diehao" {
     | { type: "element"; tag: ViewTag; style?: ViewStyle; controls: PageControl[] };
   export interface ViewEvent { action: string | null; values: Record<string,string> }
   export namespace window {
+    function registerWebApp(id:string,handler:(data:Json)=>Result<Json|void>):Disposable;
     /** menu: view. Return a tree initially (action=null) and after each button click.
      * Use a command control to start an interactive command, e.g. an Agent request. */
     function registerView(id: string, render: (event: ViewEvent) => Result<PageControl[]>): Disposable;

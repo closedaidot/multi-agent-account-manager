@@ -1,6 +1,11 @@
 use super::manifest::*;
 use super::rpc::{self, Control, Rpc, Values, MAX_STEPS};
-use super::ExtensionRuntime;
+use super::{
+    resources,
+    scheduler::Scheduler,
+    service::{Backend, Call},
+    ExtensionRuntime,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -17,6 +22,8 @@ struct Installed {
     package: Package,
     digest: String,
     enabled: bool,
+    #[serde(default)]
+    paused: BTreeSet<String>,
     settings: Data,
     storage: Data,
 }
@@ -98,6 +105,27 @@ pub enum Request {
         #[serde(default)]
         values: Values,
     },
+    WebApp {
+        command: String,
+    },
+    WebRequest {
+        command: String,
+        token: String,
+        data: Value,
+    },
+    ApproveService {
+        id: String,
+        token: String,
+    },
+    RunTask {
+        id: String,
+        task: String,
+    },
+    PauseTask {
+        id: String,
+        task: String,
+        paused: bool,
+    },
     SubmitView {
         id: String,
         token: String,
@@ -146,6 +174,9 @@ pub struct Host {
     pub(super) status: Values,
     pub(super) refresh: BTreeSet<String>,
     started: bool,
+    pub(super) backend: Backend,
+    pub(super) scheduler: Scheduler,
+    web_tokens: BTreeMap<String, String>,
 }
 
 fn owned_by(command: &str, id: &str) -> bool {
@@ -165,13 +196,13 @@ impl Host {
             }
             let read = || -> Option<Installed> {
                 if path.symlink_metadata().ok()?.is_symlink()
-                    || path.metadata().ok()?.len() > 512 * 1024
+                    || path.metadata().ok()?.len() > 3 * 1024 * 1024
                 {
                     return None;
                 }
                 let record: Installed = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
                 let m = &record.package.manifest;
-                m.validate().ok()?;
+                record.package.validate().ok()?;
                 m.settings(&record.settings).ok()?;
                 if path != dir.join(format!("{}.json", m.id)) {
                     return None;
@@ -184,7 +215,14 @@ impl Host {
                 eprintln!("无法加载扩展记录 {:?}", path.file_name());
             }
         }
+        let mut scheduler = Scheduler::default();
+        for r in installed.values().filter(|r| r.enabled) {
+            scheduler.arm(&r.package.manifest, &r.paused);
+        }
         Ok(Self {
+            scheduler,
+            backend: Box::new(|_| Err("当前环境没有管理器接口".into())),
+            web_tokens: BTreeMap::new(),
             dir,
             installed,
             active: BTreeMap::new(),
@@ -201,7 +239,7 @@ impl Host {
     fn save(&mut self, record: Installed) -> Result<(), String> {
         let id = record.package.manifest.id.clone();
         let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-        if bytes.len() > 512 * 1024 {
+        if bytes.len() > 3 * 1024 * 1024 {
             return Err("扩展记录过大".into());
         }
         crate::agent_plugins::write_bytes_atomic(&self.dir.join(format!("{id}.json")), &bytes)?;
@@ -236,20 +274,102 @@ impl Host {
         Ok(())
     }
 
+    fn service(&mut self, id: &str, call: Call) -> Result<Value, String> {
+        use Call::*;
+        let record = self.get(id)?;
+        if !record.enabled {
+            return Err("扩展已停用".into());
+        }
+        let m = &record.package.manifest;
+        call.validate(m)?;
+        match call {
+            Schedule {
+                task,
+                delay_seconds,
+            } => self.scheduler.schedule(id, &task, Some(delay_seconds)),
+            CancelTask { task } => self.scheduler.schedule(id, &task, None),
+            Http { .. }
+            | ListFiles
+            | ReadFile { .. }
+            | WriteFile { .. }
+            | RemoveFile { .. }
+            | DbGet { .. }
+            | DbPut { .. }
+            | DbDelete { .. }
+            | DbScan { .. } => resources::run(&self.dir, m, call),
+            // Manager errors may contain provider diagnostics or local paths.
+            _ => (self.backend)(call).map_err(|_| "宿主操作失败，请检查参数和应用状态".into()),
+        }
+    }
+
+    // Only this loop can resume a service call. The originating operation is
+    // retained across yields so an event can never become an interactive run.
+    fn evaluate(
+        &mut self,
+        id: &str,
+        mut args: Value,
+        interactive: bool,
+    ) -> Result<Outcome, String> {
+        let can_call =
+            interactive || matches!(args["op"].as_str(), Some("task" | "event" | "app" | "view"));
+        let mut used_network = false;
+        let started = std::time::Instant::now();
+        for step in 0..=MAX_STEPS {
+            let result = self
+                .active
+                .get(id)
+                .ok_or("扩展未激活")?
+                .dispatch_extension(args)?;
+            let mut out: Outcome =
+                serde_json::from_value(result).map_err(|e| format!("扩展输出无效：{e}"))?;
+            let Some(Rpc::Service { call }) = &out.rpc else {
+                return Ok(out);
+            };
+            if !can_call {
+                return Err("此回调不能调用宿主服务".into());
+            }
+            if call.approve() && interactive {
+                return Ok(out);
+            }
+            if step >= MAX_STEPS || started.elapsed().as_secs() >= 8 {
+                return Err("单轮宿主调用超过预算".into());
+            }
+            let Some(Rpc::Service { call }) = out.rpc.take() else {
+                unreachable!()
+            };
+            let result = if call.approve() {
+                Err("修改应用数据需从交互命令发起并经用户确认".into())
+            } else if matches!(call, Call::Http { .. })
+                && std::mem::replace(&mut used_network, true)
+            {
+                Err("单轮最多一次 HTTPS 请求".into())
+            } else {
+                self.service(id, call)
+            };
+            args = match result {
+                Ok(value)
+                    if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len()
+                        <= 256 * 1024 =>
+                {
+                    json!({"op":"resume","value":value})
+                }
+                Ok(_) => json!({"op":"resume","error":"结果超过 256 KiB，请缩小查询范围"}),
+                Err(e) => json!({"op":"resume","error":e}),
+            }
+        }
+        Err("宿主调用次数超限".into())
+    }
+
     fn dispatch(&mut self, id: &str, args: Value) -> Result<Outcome, String> {
         let page = args["op"] == "view";
-        let may_refresh = args["op"] == "event"
+        let may_refresh = args["op"] == "task"
+            || args["op"] == "app"
+            || args["op"] == "event"
             || args["op"] == "export"
             || args["op"] == "run"
             || args["op"] == "resume";
         let interactive = args["op"] == "run" || args["op"] == "resume";
-        let result = self
-            .active
-            .get(id)
-            .ok_or("扩展未激活")?
-            .dispatch_extension(args)?;
-        let out: Outcome =
-            serde_json::from_value(result).map_err(|e| format!("扩展输出无效：{e}"))?;
+        let out = self.evaluate(id, args, interactive)?;
         let record = self.get(id)?;
         if let Some(rpc) = &out.rpc {
             if !interactive {
@@ -272,7 +392,7 @@ impl Host {
                         .contributes
                         .commands
                         .iter()
-                        .any(|c| c.command == *key && c.menu == Menu::View)
+                        .any(|c| c.command == *key && matches!(c.menu, Menu::View | Menu::WebApp))
                 }))
         {
             return Err("只能从命令或事件刷新本扩展已声明的页面".into());
@@ -314,7 +434,7 @@ impl Host {
         self.refresh.extend(
             out.refresh
                 .iter()
-                .filter(|key| self.pages.contains_key(*key))
+                .filter(|key| self.pages.contains_key(*key) || self.web_tokens.contains_key(*key))
                 .cloned(),
         );
         Ok(out)
@@ -446,6 +566,7 @@ impl Host {
 
     fn clear_ui(&mut self, id: &str) {
         self.refresh.retain(|key| !owned_by(key, id));
+        self.web_tokens.retain(|key, _| !owned_by(key, id));
         self.pages.retain(|key, _| !owned_by(key, id));
         self.status.retain(|key, _| !owned_by(key, id));
     }
@@ -474,6 +595,57 @@ impl Host {
         result
     }
 
+    pub(super) fn tick(&mut self) {
+        if !self.started {
+            return;
+        }
+        self.expire();
+        for (id, task) in self.scheduler.due(std::time::Instant::now()) {
+            if !self.pending.contains_key(&id) && !self.errors.contains_key(&id) {
+                let _ = self.run_task(&id, &task, "timer", Value::Null);
+                break;
+            }
+        }
+    }
+
+    fn run_task(
+        &mut self,
+        id: &str,
+        task: &str,
+        trigger: &str,
+        payload: Value,
+    ) -> Result<(), String> {
+        if !self.get(id)?.enabled || self.pending.contains_key(id) {
+            return Err("扩展停用或忙碌".into());
+        }
+        self.scheduler.begin(id, task, trigger == "timer")?;
+        let args = json!({"op":"task","task":task,"args":{"trigger":trigger,"payload":payload}});
+        let result = self.activate(id).and_then(|_| self.call(id, args));
+        self.scheduler
+            .finish(id, task, result.as_ref().err().cloned());
+        if let Some(panel) = self.report(id, result)? {
+            self.last_event.insert(id.into(), panel);
+        }
+        Ok(())
+    }
+
+    fn event_tasks(&mut self, id: &str, event: Event, payload: &Value) {
+        if self.errors.contains_key(id) {
+            return;
+        }
+        let Ok(record) = self.get(id) else { return };
+        let tasks = self.scheduler.matching(&record.package.manifest, event);
+        let trigger = serde_json::to_value(event).unwrap();
+        for task in tasks {
+            if self
+                .run_task(id, &task, trigger.as_str().unwrap(), payload.clone())
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
     pub fn event(&mut self, event: Event, payload: Value) {
         let ids: Vec<_> = self
             .installed
@@ -495,8 +667,9 @@ impl Host {
                     .map(|panel| panel.or(welcome))
             });
             if let Ok(Some(panel)) = self.report(&id, result) {
-                self.last_event.insert(id, panel);
+                self.last_event.insert(id.clone(), panel);
             }
+            self.event_tasks(&id, event, &payload);
         }
     }
 
@@ -567,7 +740,7 @@ impl Host {
             .iter()
             .find(|c| c.command == command)
             .ok_or("未声明该命令")?;
-        if cmd.menu == Menu::View {
+        if matches!(cmd.menu, Menu::View | Menu::WebApp) {
             return Err("请通过页面入口打开".into());
         }
         let args = if cmd.menu == Menu::ChatMessage {
@@ -603,7 +776,7 @@ impl Host {
         self.interact(&id, json!({"op":"run","command":command,"args":args}), 0)
     }
 
-    pub fn handle(&mut self, request: Request) -> Result<Value, String> {
+    fn expire(&mut self) {
         let expired: Vec<_> = self
             .pending
             .iter()
@@ -613,6 +786,10 @@ impl Host {
         for id in expired {
             self.stop(&id);
         }
+    }
+
+    pub fn handle(&mut self, request: Request) -> Result<Value, String> {
+        self.expire();
         match request {
             Request::Start if !self.started => {
                 self.started = true;
@@ -638,10 +815,12 @@ impl Host {
                     package: pkg,
                     digest,
                     enabled: true,
+                    paused: BTreeSet::new(),
                     settings: Data::new(),
                     storage: Data::new(),
                 };
                 self.stop(&id);
+                resources::purge(&self.dir, &id)?;
                 self.save(record)?;
                 self.start_if_requested(&id);
             }
@@ -673,8 +852,76 @@ impl Host {
             Request::Uninstall { id } => {
                 self.get(&id)?;
                 self.stop(&id);
+                self.scheduler.remove(&id);
+                resources::purge(&self.dir, &id)?;
                 fs::remove_file(self.dir.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
                 self.installed.remove(&id);
+            }
+            Request::RunTask { id, task } => self.run_task(&id, &task, "manual", Value::Null)?,
+            Request::PauseTask { id, task, paused } => {
+                let mut r = self.get(&id)?.clone();
+                if !r.enabled
+                    || !r
+                        .package
+                        .manifest
+                        .contributes
+                        .tasks
+                        .iter()
+                        .any(|t| t.id == task)
+                {
+                    return Err("无效任务".into());
+                }
+                if paused {
+                    r.paused.insert(task.clone());
+                } else {
+                    r.paused.remove(&task);
+                }
+                self.save(r)?;
+                self.scheduler.pause(&id, &task, paused)?;
+            }
+            Request::WebApp { command } => {
+                let id = command.rsplit_once('.').ok_or("页面 ID 无效")?.0;
+                let r = self.get(id)?;
+                if !r.enabled {
+                    return Err("页面已停用".into());
+                }
+                let app = r.package.web_apps.get(&command).ok_or("未声明此页面")?;
+                let token = uuid::Uuid::new_v4().to_string();
+                let page = json!({"token":token,"js":app.js,"css":app.css});
+                self.web_tokens.insert(command, token);
+                return Ok(page);
+            }
+            Request::WebRequest {
+                command,
+                token,
+                data,
+            } => {
+                let id = command.rsplit_once('.').ok_or("页面 ID 无效")?.0;
+                if self.web_tokens.get(&command) != Some(&token)
+                    || self.pending.contains_key(id)
+                    || serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 64 * 1024
+                {
+                    return Err("页面失效、忙碌或消息超过 64 KiB".into());
+                }
+                let result = self.activate(id).and_then(|_| {
+                    self.dispatch(id, json!({"op":"app","command":command,"args":data}))
+                });
+                return self.report(id, result).map(|o| o.reply);
+            }
+            Request::ApproveService { id, token } => {
+                let pending = self.pending(&id, &token)?;
+                if !matches!(&pending.rpc, Some(Rpc::Service { .. })) {
+                    return Err("请求类型不匹配".into());
+                }
+                let pending = self.pending.remove(&id).ok_or("请求已过期")?;
+                let Some(Rpc::Service { call }) = pending.rpc else {
+                    unreachable!()
+                };
+                let args = match self.service(&id, call) {
+                    Ok(value) => json!({"op":"resume","value":value}),
+                    Err(e) => json!({"op":"resume","error":e}),
+                };
+                return self.interact(&id, args, pending.steps);
             }
             Request::Run {
                 command,
@@ -776,7 +1023,7 @@ impl Host {
                 json!({
                     "manifest":r.package.manifest, "digest":r.digest, "enabled":r.enabled,
                     "active":self.active.contains_key(id), "error":self.errors.get(id),
-                    "lastEvent":self.last_event.get(id),
+                    "lastEvent":self.last_event.get(id), "tasks":self.scheduler.list(id),
                     "settings":r.package.manifest.settings(&r.settings).unwrap_or_default()
                 })
             })
@@ -785,6 +1032,10 @@ impl Host {
     }
 
     fn start_if_requested(&mut self, id: &str) {
+        self.scheduler.remove(id);
+        if let Some(r) = self.installed.get(id).filter(|r| r.enabled) {
+            self.scheduler.arm(&r.package.manifest, &r.paused);
+        }
         if self.installed.get(id).is_some_and(|r| {
             r.enabled
                 && r.package
@@ -796,6 +1047,7 @@ impl Host {
             if let Ok(Some(panel)) = self.report(id, result) {
                 self.last_event.insert(id.to_string(), panel);
             }
+            self.event_tasks(id, Event::OnStartupFinished, &Value::Null);
         }
     }
 }

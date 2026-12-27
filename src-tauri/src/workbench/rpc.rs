@@ -11,6 +11,9 @@ pub(super) type Values = BTreeMap<String, String>;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub(super) enum Rpc {
+    Service {
+        call: super::service::Call,
+    },
     Agent {
         prompt: String,
     },
@@ -172,7 +175,7 @@ fn validate_controls<'a>(
                             c.command == *command
                                 && !matches!(
                                     c.menu,
-                                    Menu::ChatMessage | Menu::Composer | Menu::View
+                                    Menu::ChatMessage | Menu::Composer | Menu::View | Menu::WebApp
                                 )
                         })
                     })
@@ -235,6 +238,12 @@ impl Rpc {
     pub fn validate(&self, manifest: &Manifest) -> Result<(), String> {
         let permitted = |p| manifest.permissions.contains(&p);
         match self {
+            Self::Service { call } => {
+                call.validate(manifest)?;
+                if !call.approve() {
+                    return Err("无效审批请求".into());
+                }
+            }
             Self::Agent { prompt } => {
                 if !permitted(Permission::Invoke)
                     || prompt.trim().is_empty()

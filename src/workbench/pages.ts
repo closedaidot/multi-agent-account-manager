@@ -1,13 +1,16 @@
+import { mountApp } from "./app-frame";
 import { invoke } from "@tauri-apps/api/core";
 import type { DesktopExtensionTab } from "../extensions";
 import { escapeHtml as esc, tHtml as tr, t } from "../i18n";
 import { mountView, type Control } from "./webview";
 
-type ViewCommand = { command: string; title: string; owner: string };
+type ViewCommand = { menu: string; command: string; title: string; owner: string };
 type Tree = { token: string; controls: Control[] };
 type Page = {
   command: string;
   tree?: Tree;
+  port?: MessagePort;
+  state?: unknown;
   error?: string;
   values: Record<string,string>;
   busy: boolean;
@@ -18,7 +21,7 @@ type Page = {
 let commands: ViewCommand[] = [];
 let page: Page | undefined;
 export const pageId = (command: string) => "wb:" + command;
-export const clearPage = () => { page = undefined; };
+export const clearPage = () => { page?.port?.close(); page = undefined; };
 
 export function registerPages(items: ViewCommand[], changedId?: string) {
   commands = items;
@@ -51,7 +54,7 @@ export function renderPage(command: string) {
     <header><strong>${esc(item.title)}</strong><small>${tr("扩展")} · ${esc(command.slice(0, command.lastIndexOf(".")))}</small>
       <button class="mini-btn" data-wb-refresh type="button">${tr("刷新")}</button></header>
     <div role="status" hidden></div>
-    <iframe title="${esc(item.title)}" sandbox="allow-same-origin"></iframe>
+    <iframe title="${esc(item.title)}" sandbox="${item.menu === "webApp" ? "allow-scripts" : "allow-same-origin"}"></iframe>
   </section>`;
 }
 
@@ -71,11 +74,18 @@ export function bindPage(run: (command: string) => void) {
   const root = document.querySelector<HTMLElement>("[data-wb-page]");
   const command = root?.dataset.wbPage;
   if (!command || !root) return;
-  if (page?.command !== command) page = { command, values: Object.create(null), busy: false };
+  if (page?.command !== command) {
+    clearPage();
+    page = { command, values: Object.create(null), busy: false };
+  }
   const current = page;
   const refresh = root.querySelector<HTMLButtonElement>("[data-wb-refresh]")!;
   const status = root.querySelector<HTMLElement>('[role="status"]')!;
   const frame = root.querySelector("iframe")!;
+
+  if (commands.some(c => c.command === command && c.menu === "webApp")) {
+    return mountApp(command, frame, status, refresh, current);
+  }
 
   // Keep unsubmitted input across refreshes without submitting removed fields.
   function preserve(edits: Record<string,string>, items: Control[], result: Record<string,string>) {

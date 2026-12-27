@@ -2,7 +2,11 @@
 //! context is owned by a desktop child or a bounded worker on mobile.
 mod host;
 mod manifest;
+mod resources;
 mod rpc;
+mod scheduler;
+mod service;
+pub(crate) use service::{Call, Conversation, Key};
 
 #[cfg(all(desktop, not(test)))]
 mod process;
@@ -42,10 +46,24 @@ fn provider_list() -> Vec<Value> {
 }
 
 impl Workbench {
+    #[cfg(test)]
     pub fn new(
         directory: PathBuf,
         allowed: bool,
         ui_changed: impl Fn(Value) + Send + 'static,
+    ) -> Self {
+        Self::with_backend(
+            directory,
+            allowed,
+            ui_changed,
+            Box::new(|_| Err("宿主服务不可用".into())),
+        )
+    }
+    pub fn with_backend(
+        directory: PathBuf,
+        allowed: bool,
+        ui_changed: impl Fn(Value) + Send + 'static,
+        backend: service::Backend,
     ) -> Self {
         if !allowed {
             return Self(None);
@@ -55,30 +73,40 @@ impl Workbench {
             .name("extension-host".into())
             .spawn(move || {
                 let mut host = Host::open(directory);
+                if let Ok(h) = &mut host {
+                    h.backend = backend;
+                }
                 let mut previous = rpc::Values::new();
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        Job::Handle(request, reply) => {
-                            let result = match &mut host {
-                                Ok(h) => h.handle(request),
-                                Err(e) => Err(e.clone()),
-                            };
-                            let _ = reply.send(result);
-                        }
-                        Job::Chat(event, scope, text) => {
-                            if let Ok(h) = &mut host {
-                                h.event(event, json!({"scope":scope, "text":text}));
+                loop {
+                    use std::sync::mpsc::RecvTimeoutError;
+                    match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => (),
+                        Ok(job) => match job {
+                            Job::Handle(request, reply) => {
+                                let result = match &mut host {
+                                    Ok(h) => h.handle(request),
+                                    Err(e) => Err(e.clone()),
+                                };
+                                let _ = reply.send(result);
                             }
-                        }
-                        Job::Shutdown(done) => {
-                            drop(host);
-                            let _ = done.send(());
-                            break;
-                        }
+                            Job::Chat(event, scope, text) => {
+                                if let Ok(h) = &mut host {
+                                    h.event(event, json!({"scope":scope, "text":text}));
+                                }
+                            }
+                            Job::Shutdown(done) => {
+                                drop(host);
+                                let _ = done.send(());
+                                break;
+                            }
+                        },
                     }
                     if let Ok(h) = &mut host {
+                        h.tick();
                         if h.status != previous || !h.refresh.is_empty() {
-                            ui_changed(json!({"status":h.status, "refresh":std::mem::take(&mut h.refresh)}));
+                            let refresh = std::mem::take(&mut h.refresh);
+                            ui_changed(json!({"status": h.status, "refresh": refresh}));
                             previous.clone_from(&h.status);
                         }
                     }

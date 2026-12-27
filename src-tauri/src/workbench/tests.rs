@@ -748,3 +748,360 @@ fn refresh_requests_are_scoped_and_cannot_cause_render_loops() {
         assert!(h.handle(Request::List).unwrap()["items"][0]["error"].is_string());
     }
 }
+
+fn service_fixture(permissions: Value, body: &str) -> Value {
+    let mut p: Value = serde_json::from_str(&fixture("")).unwrap();
+    p["manifest"]["permissions"] = permissions;
+    p["manifest"]["activationEvents"] = json!([]);
+    p["code"] = json!(format!(
+        r#"const d=require('diehao');
+        exports.activate=()=>d.commands.registerCommand('test.life.get',async ({{input}})=>{{{body}}});"#
+    ));
+    p
+}
+
+#[test]
+fn service_calls_are_scoped_and_writes_require_the_exact_approved_payload() {
+    let f = Fixture::new();
+    let mut host = f.open();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    host.backend = Box::new(move |c| {
+        log.lock().unwrap().push(json!(&c));
+        Ok(match c {
+            Call::Notes => json!([{"id":"one"}]),
+            Call::SaveNote { .. } => json!("saved"),
+            _ => panic!("unexpected call"),
+        })
+    });
+    let pkg = service_fixture(
+        json!(["notes.read", "notes.write"]),
+        r#"
+        let denied=false;
+        try {await d.accounts.list()} catch {denied=true}
+        if (!denied) throw Error("unexpected grant");
+        const [note]=await d.notes.list();
+        return await d.notes.save({id:note.id,title:"Draft",text:"review me",updatedAtMs:123});
+    "#,
+    );
+    install(&mut host, &pkg.to_string());
+    let response = send(&mut host, json!({"op":"run","command":"test.life.get"})).unwrap();
+    assert_eq!(response["approval"]["kind"], "service");
+    assert_eq!(response["approval"]["call"]["text"], "review me");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let approve =
+        json!({"op":"approveService","id":"test.life","token":response["approval"]["token"]});
+    let mut forged = approve.clone();
+    forged["call"] = json!({"op":"saveNote","text":"forged"});
+    assert!(serde_json::from_value::<Request>(forged).is_err());
+    assert_eq!(
+        send(&mut host, approve.clone()).unwrap()["panel"]["text"],
+        "saved"
+    );
+    assert!(send(&mut host, approve).is_err());
+    assert_eq!(seen.lock().unwrap()[1], response["approval"]["call"]);
+    let response = send(&mut host, json!({"op":"run","command":"test.life.get"})).unwrap();
+    send(&mut host, json!({"op":"reload","id":"test.life"})).unwrap();
+    assert!(send(
+        &mut host,
+        json!({"op":"approveService","id":"test.life","token":response["approval"]["token"]})
+    )
+    .is_err());
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn bootstrap_leaves_room_for_a_120_kib_extension() {
+    let mut pkg: super::manifest::Package = serde_json::from_str(DEMO).unwrap();
+    pkg.code = " ".repeat(120 * 1024);
+    assert!(pkg.script().len() <= 128 * 1024);
+}
+
+#[test]
+fn manager_diagnostics_are_not_exposed_to_extensions() {
+    let f = Fixture::new();
+    let mut host = f.open();
+    host.backend = Box::new(|_| Err("private provider diagnostics".into()));
+    let pkg = service_fixture(
+        json!(["accounts.read"]),
+        r#"try { await d.accounts.list() } catch(e) { return e.message }"#,
+    );
+    install(&mut host, &pkg.to_string());
+    let error = run(&mut host, "test.life.get", None).unwrap();
+    assert!(error.contains("宿主操作失败"));
+    assert!(!error.contains("private provider diagnostics"));
+}
+
+#[test]
+fn sdk_routes_each_manager_api_to_a_typed_service() {
+    let f = Fixture::new();
+    let mut host = f.open();
+    host.backend = Box::new(|call| Ok(json!(call)["op"].clone()));
+    let p = service_fixture(
+        json!([
+            "accounts.read",
+            "accounts.switch",
+            "sessions.read",
+            "sessions.switch",
+            "messages.read",
+            "messages.send",
+            "groups.read",
+            "groups.manage",
+            "workflows.read",
+            "workflows.write",
+            "notes.read"
+        ]),
+        r#"
+        const key={providerId:"cue",uuid:"test",alias:"Demo",active:true};
+        const c={scope:"direct",account:key};
+        return [await d.accounts.list(),await d.sessions.list(),await d.messages.list(c),
+          await d.groups.list(),await d.workflows.get("g"),await d.notes.read("n"),
+          await d.accounts.switchTo(key),await d.sessions.switchTopic(key,"topic"),
+          await d.messages.send({scope:"group",groupId:"g"},"hello"),await d.groups.open("g"),
+          await d.groups.create("test",[key]),await d.workflows.update({groupId:"g",mode:"review",maxHops:2})];
+    "#,
+    );
+    install(&mut host, &p.to_string());
+    let mut next = send(&mut host, json!({"op":"run","command":"test.life.get"})).unwrap();
+    for op in [
+        "switchAccount",
+        "switchTopic",
+        "sendMessage",
+        "openGroup",
+        "createGroup",
+        "setWorkflow",
+    ] {
+        assert_eq!(next["approval"]["call"]["op"], op);
+        next = send(
+            &mut host,
+            json!({"op":"approveService","id":"test.life","token":next["approval"]["token"]}),
+        )
+        .unwrap();
+    }
+    let result: Value = serde_json::from_str(next["panel"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        result,
+        json!([
+            "accounts",
+            "sessions",
+            "messages",
+            "groups",
+            "workflow",
+            "readNote",
+            "switchAccount",
+            "switchTopic",
+            "sendMessage",
+            "openGroup",
+            "createGroup",
+            "setWorkflow"
+        ])
+    );
+}
+
+#[test]
+fn files_and_sqlite_are_private_persistent_and_removed_on_uninstall() {
+    let f = Fixture::new();
+    let mut host = f.open();
+    let perm = json!(["files.read", "files.write", "database"]);
+    let pkg = service_fixture(
+        perm.clone(),
+        r#"
+        if(input==="write"){
+          await d.files.writeText("log.txt","α");
+          await d.database.put("docs","a",{count:1});
+          await d.database.put("docs","b","text");
+          await d.database.put("docs","c",false);
+          await d.database.remove("docs","c");
+          return await d.database.scan("docs",{after:"a",limit:1});
+        }
+        if(input==="read")return [await d.files.readText("log.txt"),await d.database.get("docs","a")];
+        for(const name of ["../secret","/absolute","foo/bar","a\\b","..",".hidden","nul:stream"]){
+          let denied=false;
+          try {await d.files.writeText(name,"x")} catch {denied=true}
+          if(!denied)throw Error("invalid path allowed")
+        }
+        return [await d.files.list(),await d.database.get("docs","a")];
+    "#,
+    );
+    let exec = |h: &mut Host, input: &str| -> Value {
+        let r = send(
+            h,
+            json!({"op":"run","command":"test.life.get","input":input}),
+        )
+        .unwrap();
+        serde_json::from_str(r["panel"]["text"].as_str().unwrap()).unwrap()
+    };
+    install(&mut host, &pkg.to_string());
+    assert_eq!(
+        exec(&mut host, "write"),
+        json!([{"key":"b","value":"text"}])
+    );
+    drop(host);
+    let mut host = f.open();
+    assert_eq!(exec(&mut host, "read"), json!(["α",{"count":1}]));
+    let other = pkg.to_string().replace("test.life", "test.other");
+    install(&mut host, &other);
+    assert_eq!(run(&mut host, "test.other.get", None).unwrap(), "[[],null]");
+    send(&mut host, json!({"op":"uninstall","id":"test.life"})).unwrap();
+    install(&mut host, &pkg.to_string());
+    assert_eq!(exec(&mut host, "list"), json!([[], null]));
+}
+
+#[test]
+fn web_app_ports_are_single_instance_and_cannot_approve_writes() {
+    let f = Fixture::new();
+    let mut host = f.open();
+    let mut pkg = service_fixture(json!(["window.webApp", "notes.write"]), "");
+    pkg["manifest"]["contributes"]["commands"][0]["menu"] = json!("webApp");
+    assert!(send(&mut host, json!({"op":"preview","raw":pkg.to_string()})).is_err());
+    pkg["webApps"] = json!({"test.life.get":{"js":"throw Error('browser only')"}});
+    pkg["code"] = json!(
+        r#"const d=require("diehao");exports.activate=()=>d.window.registerWebApp("test.life.get",async data=>{
+        try {await d.notes.save({title:"x",text:"no"})}catch{return data}
+        throw Error("unexpected approval");
+    })"#
+    );
+    install(&mut host, &pkg.to_string());
+    let open = json!({"op":"webApp","command":"test.life.get"});
+    let first = send(&mut host, open.clone()).unwrap();
+    let msg = json!({"op":"webRequest","command":"test.life.get","token":first["token"],"data":{"op":"read","n":7}});
+    assert_eq!(send(&mut host, msg.clone()).unwrap(), msg["data"]);
+    send(&mut host, open).unwrap();
+    assert!(send(&mut host, msg).is_err());
+}
+
+#[test]
+fn studio_snapshot_refreshes_the_live_archive_and_publish_requires_review() {
+    let f = Fixture::new();
+    let mut h = f.open();
+    install(&mut h, include_str!("../../../examples/studio.dhx.json"));
+    let board = "sample.studio.board";
+    let archive = "sample.studio.archive";
+    let edit = send(&mut h, json!({"op":"webApp","command":board})).unwrap();
+    let view = send(&mut h, json!({"op":"webApp","command":archive})).unwrap();
+    let request =
+        json!({"op":"webRequest","command":archive,"token":view["token"],"data":"snapshot"});
+    assert!(send(&mut h, request.clone())
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("还没有快照"));
+    let save =
+        json!({"op":"webRequest","command":board,"token":edit["token"],"data":{"text":"draft"}});
+    assert_eq!(send(&mut h, save).unwrap(), true);
+    send(
+        &mut h,
+        json!({"op":"runTask","id":"sample.studio","task":"backup"}),
+    )
+    .unwrap();
+    assert_eq!(h.refresh.iter().collect::<Vec<_>>(), vec![archive]);
+    assert_eq!(send(&mut h, request).unwrap(), "draft");
+    let result = send(
+        &mut h,
+        json!({"op":"run","command":"sample.studio.publish"}),
+    )
+    .unwrap();
+    assert_eq!(result["approval"]["call"]["op"], "saveNote");
+    assert_eq!(result["approval"]["call"]["text"], "draft");
+}
+
+#[test]
+fn timer_event_pause_and_guest_rescheduling_respect_lifecycle() {
+    let f = Fixture::new();
+    let mut host = f.open();
+    let mut p = service_fixture(
+        json!(["storage", "chat.readSentMessages", "tasks.background"]),
+        "",
+    );
+    p["manifest"]["activationEvents"] = json!(["onDidSendMessage"]);
+    p["manifest"]["contributes"]["tasks"] =
+        json!([{"id":"job","title":"Job","events":["onDidSendMessage"],"intervalSeconds":60}]);
+    p["code"] = json!(
+        r#"const d=require("diehao");
+      exports.activate=({storage})=>{
+        d.tasks.registerTask("job",({trigger,payload})=>storage.update("last",[trigger,payload?.text??null]));
+        d.commands.registerCommand("test.life.get",async({input})=>{
+          if(input==="cancel")await d.tasks.cancel("job");
+          if(input==="schedule")await d.tasks.schedule("job",1);
+          return storage.get("last",[]);
+        });
+      }"#
+    );
+    install(&mut host, &p.to_string());
+    host.handle(Request::Start).unwrap();
+    host.event(Event::OnDidSendMessage, json!({"text":"hi"}));
+    assert_eq!(
+        run(&mut host, "test.life.get", None).unwrap(),
+        r#"["onDidSendMessage","hi"]"#
+    );
+    let pause = json!({"op":"pauseTask","id":"test.life","task":"job","paused":true});
+    send(&mut host, pause.clone()).unwrap();
+    drop(host);
+    let mut host = f.open();
+    host.handle(Request::Start).unwrap();
+    host.event(Event::OnDidSendMessage, json!({"text":"blocked"}));
+    assert_eq!(
+        run(&mut host, "test.life.get", None).unwrap(),
+        r#"["onDidSendMessage","hi"]"#
+    );
+    let mut resume = pause;
+    resume["paused"] = json!(false);
+    send(&mut host, resume).unwrap();
+    send(
+        &mut host,
+        json!({"op":"run","command":"test.life.get","input":"cancel"}),
+    )
+    .unwrap();
+    assert!(host
+        .scheduler
+        .due(std::time::Instant::now() + std::time::Duration::from_secs(120))
+        .is_empty());
+    send(
+        &mut host,
+        json!({"op":"run","command":"test.life.get","input":"schedule"}),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    host.tick();
+    assert_eq!(
+        run(&mut host, "test.life.get", None).unwrap(),
+        r#"["timer",null]"#
+    );
+    send(
+        &mut host,
+        json!({"op":"toggle","id":"test.life","enabled":false}),
+    )
+    .unwrap();
+    assert!(host.scheduler.list("test.life").is_empty());
+    p["manifest"]["contributes"]["tasks"][0]["intervalSeconds"] = json!(1);
+    assert!(send(&mut host, json!({"op":"preview","raw":p.to_string()})).is_err());
+}
+
+#[test]
+fn network_permission_and_origin_are_both_mandatory() {
+    let f = Fixture::new();
+    let mut host = f.open();
+    let mut p = service_fixture(
+        json!(["net.http"]),
+        r#"try{return await d.http.request({url:"https://other.example/"})}catch(e){return e.message}"#,
+    );
+    for origins in [
+        json!([]),
+        json!(["http://example.org"]),
+        json!(["https://localhost"]),
+        json!(["https://*.example.org"]),
+        json!(["https://api..example.org"]),
+        json!(["https://127.0.0.1"]),
+        json!(["https://example.org/path"]),
+    ] {
+        p["manifest"]["httpOrigins"] = origins;
+        assert!(send(&mut host, json!({"op":"preview","raw":p.to_string()})).is_err());
+    }
+    p["manifest"]["httpOrigins"] = json!(["https://example.org"]);
+    install(&mut host, &p.to_string());
+    assert!(run(&mut host, "test.life.get", None)
+        .unwrap()
+        .contains("HTTPS"));
+    p["manifest"]["permissions"] = json!([]);
+    assert!(send(&mut host, json!({"op":"preview","raw":p.to_string()})).is_err());
+}

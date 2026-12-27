@@ -2,6 +2,7 @@
 mod browser_bridge;
 mod agent_backend;
 mod workbench;
+mod workbench_api;
 mod agent_plugins;
 mod desktop_tools;
 mod doc_extract;
@@ -4379,6 +4380,21 @@ pub fn run() {
 
   let builder = tauri::Builder::default();
 
+  // Only the fixed, script-isolated page loader lives on this origin.
+  let builder = builder.register_uri_scheme_protocol("dhpage", |ctx, req| {
+    let valid = ctx.webview_label() == "manager" && req.uri().path() == "/frame";
+    tauri::http::Response::builder()
+      .status(if valid { 200 } else { 404 })
+      .header("Content-Type", "text/html; charset=utf-8")
+      .header("Cache-Control", "no-store")
+      .header("Referrer-Policy", "no-referrer")
+      .header("X-DNS-Prefetch-Control", "off")
+      .header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=(), payment=()")
+      .header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; worker-src 'none'")
+      .body(if valid { include_bytes!("workbench/frame.html").to_vec() } else { vec![] })
+      .expect("static extension frame")
+  });
+
   let builder = builder.register_uri_scheme_protocol("hotdist", |ctx, req| {
     if ctx.webview_label() != "manager" {
       return tauri::http::Response::builder()
@@ -4465,15 +4481,18 @@ pub fn run() {
       let win_state_path = desktop_window_state_path(&app_data_dir);
       std::thread::spawn(move || cleanup_stale_dropped_attachments(cleanup_dir));
       let workbench_app = app.handle().clone();
-      app.manage(workbench::Workbench::new(
+      let session_mgr = Arc::new(SessionManager::new(app_data_dir.clone()));
+      let api_manager = Arc::clone(&session_mgr);
+      let api_app = app.handle().clone();
+      app.manage(workbench::Workbench::with_backend(
         app_data_dir.join("workbench-extensions"),
         agent_plugins::allow_unverified_plugins(),
         move |change| {
           use tauri::Emitter;
           let _ = workbench_app.emit_to("manager", "workbench-ui", change);
         },
+        Box::new(move |call| tauri::async_runtime::block_on(workbench_api::execute(&api_app, &api_manager, call))),
       ));
-      let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
@@ -4611,6 +4630,8 @@ pub fn run() {
                 url.as_str() == "about:blank"
                   || url.as_str() == "about:srcdoc"
                   || url.scheme() == "tauri"
+                  || url.scheme() == "dhpage"
+                  || url.domain() == Some("dhpage.localhost")
                   || url.scheme() == "musespace"
                   || url.domain() == Some("tauri.localhost")
                   || url.domain() == Some("musespace.localhost")
@@ -4726,6 +4747,8 @@ pub fn run() {
                       url.as_str() == "about:blank"
                         || url.as_str() == "about:srcdoc"
                         || url.scheme() == "tauri"
+                        || url.scheme() == "dhpage"
+                        || url.domain() == Some("dhpage.localhost")
                         || url.scheme() == "musespace"
                         || url.domain() == Some("tauri.localhost")
                         || url.domain() == Some("musespace.localhost")

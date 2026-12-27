@@ -2,6 +2,8 @@
 
 工作台扩展可以把自己的页面放进叠号侧栏，更新顶部状态，在单聊、群聊和命令面板中提供操作。扩展作者只需修改扩展目录并打包。用户导入后，宿主根据清单挂载入口，无需重新编译叠号。要接入一个新的 AI 服务，请继续使用 [DAP 协议插件](agent-plugin-system-design.md)。两套插件使用独立的安装目录和生命周期。工作台扩展可以请求已安装的协议服务处理文本。
 
+要用 React 或 Vue 开发完整页面，打开「插件中心 → 工作台扩展 → 试用示例 · 工作日志」。[独立页面、宿主 API、自动化与资源访问](workbench-platform.md)介绍这个示例的打包方式、接口和权限。
+
 ## 用一个扩展打通聊天、页面和草稿
 
 打开「插件中心 → 工作台扩展 → 试用示例 · 片段架」，核对权限并安装。也可直接导入 [片段架安装包](../examples/snippet-shelf.dhx.json)。整个流程不调用在线服务。
@@ -75,7 +77,7 @@ npm run extension:pack -- examples/writing-desk
 
 打包器从 TypeScript 入口开始类型检查，再通过 esbuild 把静态导入的本地模块和已安装的纯 JavaScript 依赖打成单个 CommonJS 文件。可以像[写作台](../examples/writing-desk/src/extension.ts)那样拆分文件。第三方库需要在扩展开发目录安装，打包前请检查来源和体积。选择可在 QuickJS 中运行的依赖。运行时只提供 `diehao` 模块，没有 Node.js 内置模块、动态包加载器或浏览器对象。
 
-生成的 JSON 包含 `manifest` 和 `code`。导入时，宿主校验实际清单并只编译脚本。用户确认时，宿主重新核验同一包的 SHA-256。摘要用于检测文件变化，无法证明作者身份。
+生成的 JSON 包含 `manifest` 和 `code`，有独立页面时还包含 `webApps`。导入时，宿主校验实际清单并只编译脚本。用户确认时，宿主重新核验同一包的 SHA-256。摘要用于检测文件变化，无法证明作者身份。
 
 ## 清单和生命周期
 
@@ -92,6 +94,7 @@ npm run extension:pack -- examples/writing-desk
 | 桌面侧边栏 | `sidebar` | `commands.registerCommand` | 空输入 |
 | 消息操作 | `chatMessage` | `commands.registerCommand` | `{ text }` |
 | 桌面侧栏页面 | `view` | `window.registerView` | `{ action, values }` |
+| 独立网页 | `webApp` | `window.registerWebApp` | 当前页面通过 `window.diehao.request` 发送的 JSON |
 | 顶部状态按钮 | `statusBar` | `commands.registerCommand` | 空输入 |
 | 单聊和群聊输入框 | `composer` | `chat.registerDraftAction` | `{ draft }` |
 | 文本工具 | `tool` | `tools.registerTool` | `{ input }` |
@@ -100,7 +103,7 @@ npm run extension:pack -- examples/writing-desk
 
 ## 页面、状态和草稿
 
-给页面声明 `window.webview` 权限。例如，清单中的 `example.counter.open` 是 `view`，`example.counter.total` 是 `statusBar`。以下代码就可以同时添加侧栏页和状态按钮。
+给声明式页面 `view` 声明 `window.webview` 权限。例如，清单中的 `example.counter.open` 是 `view`，`example.counter.total` 是 `statusBar`。以下代码就可以同时添加侧栏页和状态按钮。
 
 ```ts
 import * as app from "diehao";
@@ -133,7 +136,7 @@ export function activate(ctx: app.ExtensionContext) {
 - 页面支持只读内容，最多 256 个控件、8 层嵌套。使用 `element` 组装网格、表格和卡片。标签和样式属性见 [ViewTag 和 ViewStyle](../extension-sdk/index.d.ts)。样式值最多 96 个 ASCII 字符，支持数字、字母、空格及 `#%.,()-`，禁止 URL。分组需包含至少一个子项。
 - 页面中的 `command` 按钮可启动同一扩展的常规命令、文本工具或状态命令。需要调用 Agent、其他扩展或交互面板时，在这些命令里发起请求。页面渲染回调本身不能挂起等待授权。
 - 命令或事件中调用 `window.refreshView(id)` 可刷新本扩展已打开的页面。同一轮的多个刷新请求会合并，待命令完成后生效。渲染时禁止递归请求刷新。状态按钮默认显示清单标题，可调用 `window.setStatusBarText(id, text)` 更新，传入 `null` 恢复标题。需要启动时更新的扩展可声明 `onStartupFinished`。
-- 输入框操作需要 `chat.readDraft` 权限。仅用户点选该操作后传入当前草稿正文，最多 64 KiB。返回字符串以预览新草稿，返回 `undefined` 放弃修改。用户确认时宿主重新核对当前会话、单聊话题和原草稿。扩展不能触发发送。
+- 输入框操作需要 `chat.readDraft` 权限。仅用户点选该操作后传入当前草稿正文，最多 64 KiB。返回字符串以预览新草稿，返回 `undefined` 放弃修改。用户确认时宿主重新核对当前会话、单聊话题和原草稿。这个草稿接口仅能提供替换建议。主动发送需要额外声明 `messages.send` 并逐次确认。
 
 ```ts
 app.chat.registerDraftAction("example.writer.bullets", ({ draft }) =>
@@ -156,7 +159,9 @@ app.chat.registerDraftAction("example.writer.bullets", ({ draft }) =>
 | `commands.call` | 结合 `imports` 请求其他扩展明确开放的命令，逐次批准后传参并取得返回值 |
 | `storage` | `ctx.storage.get(key, fallback)` 和 `ctx.storage.update(key, value)` 读写独立 JSON 数据，传入 undefined 删除键 |
 
-宿主不会向工作台脚本提供原始账号凭据、代理设置、文件系统、直接网络访问或 Tauri 命令。扩展配置和本地数据以 JSON 保存，不能用于保存密钥。桌面端在独立子进程中预编译包，每个激活的扩展各占一个 QuickJS 子进程。进程异常退出时，可从列表重新加载该扩展。管道通信限制为每帧 2 MiB，每次往返最多等待 8 秒。主进程负责检查权限、管理本地数据和调用账号。移动端在应用进程内使用 QuickJS 上下文。桌面子进程与应用使用同一系统用户，未配置额外的操作系统权限沙箱。请只安装来自可信来源的包。
+[高级权限表](workbench-platform.md)列出了账号、会话、消息、群聊、笔记、工作流、独立页面、任务、HTTPS、文件和数据库接口。宿主不会向工作台脚本提供原始账号凭据、代理设置或任意 Tauri 命令。获得权限后，脚本可以访问指定公网 HTTPS 来源和自己的文件及 SQLite 数据。请勿在扩展配置或数据中保存密钥。
+
+桌面端在独立子进程中预编译包，每个激活的扩展各占一个 QuickJS 子进程。进程异常退出时，可从列表重新加载该扩展。管道通信限制为每帧 2 MiB，每次往返最多等待 8 秒。主进程负责检查权限、管理本地数据和调用账号。移动端在应用进程内使用 QuickJS 上下文。桌面子进程与应用使用同一系统用户，未配置额外的操作系统权限沙箱。请只安装来自可信来源的包。
 
 ```ts
 app.commands.registerCommand<app.SelectedMessage>("sample.translator.translate", async ({ text }) => {
@@ -167,7 +172,7 @@ app.commands.registerCommand<app.SelectedMessage>("sample.translator.translate",
 
 ## 连续交互与取消
 
-在命令中依次 `await` 面板、跨扩展命令或 Agent。每条命令最多请求宿主 32 次。同一扩展只能有一个待处理请求。宿主等候用户或网络时，其他扩展仍能响应。激活、停用、事件回调和被其他扩展调用的命令都不能发起这三类交互。不要用 `Promise.all` 并行发起请求。
+在命令中依次 `await` 面板、跨扩展命令、Agent 或需要确认的宿主操作。每条命令最多 32 步交互。同一扩展只能有一个待处理请求。等候用户确认时，其他扩展仍能响应。激活、停用、页面、后台任务、事件回调和被其他扩展调用的命令都不能发起这四类交互。不要用 `Promise.all` 并行发起宿主请求。
 
 每一步的确认标识只用一次，且绑定到当前扩展实例。每一步最多等待 5 分钟，Agent 网络请求上限为 180 秒。关闭面板、返回列表、停用或重载会中止后续执行并释放当前上下文。已发给服务端的请求无法撤回，已经保存的本地更改不会回滚。Agent 请求失败会终止本次执行。跨扩展命令失败可以用 `try/catch` 处理。
 
@@ -205,7 +210,7 @@ if (typeof summary === "string") app.window.showInformationMessage(summary);
 
 ## 资源限制和测试
 
-每个上下文内存上限 32 MiB，单次 JS 执行预算 3 秒。最多安装 32 个、同时激活 8 个扩展。脚本连同运行时引导代码不得超过 128 KiB，扩展包不超过 256 KiB。每个扩展最多保存 256 个键、64 KiB 数据。所选消息和 Agent 回复上限为 256 KiB，Agent 提示词为 64 KiB，工具输入为 8 KiB。每次返回给宿主的 JSON 总计不超过 128 KiB。
+每个 QuickJS 上下文内存上限 32 MiB，单次 JS 执行预算 3 秒。最多安装 32 个、同时激活 8 个扩展。脚本连同运行时引导代码不得超过 128 KiB，普通扩展包不超过 256 KiB，带独立网页的包不超过 2 MiB。每个扩展的 `ctx.storage` 最多保存 256 个键、64 KiB 数据。所选消息和 Agent 回复上限为 256 KiB，Agent 提示词为 64 KiB，工具输入为 8 KiB。每次返回给宿主的 JSON 总计不超过 128 KiB。
 
 事件为尽力投递。工作线程队列已满、扩展等待交互、扩展出错或消息超过大小限制时，事件可能跳过。不要依靠该机制进行完整聊天归档。
 

@@ -8,20 +8,23 @@ import shelf from "../../examples/snippet-shelf.dhx.json?raw";
 import { clearPage, registerPages, renderPage } from "./pages";
 import "./workbench.css";
 
-type Menu = "commandPalette" | "chatMessage" | "sidebar" | "tool" | "view" | "statusBar" | "composer";
+type Menu = "commandPalette" | "chatMessage" | "sidebar" | "tool" | "view" | "statusBar" | "composer" | "webApp";
 type SettingValue = string | number | boolean;
 interface Command { command: string; title: string; menu: Menu; keybinding: string | null; exportTo: string[] }
 interface Manifest {
   id: string; name: string; description: string; version: string;
   permissions: string[]; activationEvents: string[]; imports: string[];
-  contributes: { commands: Command[]; configuration: { key: string; title: string; default: SettingValue }[] };
+  httpOrigins: string[];
+  contributes: { tasks: {id:string;title:string;intervalSeconds?:number;events:string[]}[]; commands: Command[]; configuration: { key: string; title: string; default: SettingValue }[] };
 }
 interface Preview { manifest: Manifest; digest: string }
 interface Installed extends Preview {
   lastEvent?: Output["panel"];
+  tasks: {id:string; paused:boolean; runs:number; lastMs:number|null; nextMs:number|null; error:string|null}[];
   enabled: boolean; active: boolean; error: string | null; settings: Record<string, SettingValue>;
 }
 type Approval = { token: string } & (
+  | { kind: "service"; call: { op: string } }
   | { kind: "agent"; prompt: string }
   | { kind: "command"; command: string; args: unknown; digest: string }
   | { kind: "view"; title: string; controls: Control[] }
@@ -43,6 +46,24 @@ type Page =
   | { kind: "output"; result: Output };
 
 const permissions: Record<string, string> = {
+  "accounts.read": "读取账号别名、标识和当前选择",
+  "accounts.switch": "经确认切换账号",
+  "sessions.read": "读取单聊会话和归档话题列表",
+  "sessions.switch": "经确认切换单聊话题",
+  "messages.read": "读取单聊、群聊和归档话题中的消息正文",
+  "messages.send": "经逐次确认发送单聊或群聊消息，可能消耗额度",
+  "groups.read": "读取群聊名称和成员标识",
+  "groups.manage": "经确认创建或打开群聊",
+  "notes.read": "读取笔记列表和正文",
+  "notes.write": "经确认创建或覆盖笔记",
+  "workflows.read": "读取群聊协作模式和指挥官",
+  "workflows.write": "经确认修改群聊协作模式",
+  "net.http": "可将已授权的数据发送到以下 HTTPS 来源，包括后台请求",
+  "files.read": "读取本扩展私有目录的文本文件",
+  "files.write": "写入或删除本扩展私有目录的文本文件",
+  database: "读写本扩展独立的 SQLite 数据库",
+  "tasks.background": "叠号运行时允许后台任务，即使页面已关闭",
+  "window.webApp": "运行独立脚本页面，请勿在扩展页面输入敏感信息",
   "chat.readDraft": "仅在选择输入框操作后读取当前草稿。修改需手动应用，不会自动发送",
   "chat.readSelectedMessage": "仅在手动调用时读取选中的一条消息",
   "chat.readReceivedMessages": "后台读取单聊和群聊中每条已完成的助手回复正文",
@@ -55,7 +76,7 @@ const permissions: Record<string, string> = {
   storage: "在本机保存本扩展的数据",
 };
 const menus: Record<Menu, string> = {
-  view: "工作台页面", composer: "输入框菜单", statusBar: "状态栏",
+  webApp: "独立脚本页面", view: "工作台页面", composer: "输入框菜单", statusBar: "状态栏",
   commandPalette: "命令面板", chatMessage: "消息菜单", sidebar: "侧边栏", tool: "文本工具",
 };
 const request = <T>(request: object) => invoke<T>("extension_workbench", { request });
@@ -66,7 +87,7 @@ let status: Record<string,string> = {};
 function sync(snap: Snapshot, changedId?: string) {
   installed = snap.items;
   status = snap.status;
-  registerPages(contributions().filter(c => c.menu === "view"), changedId);
+  registerPages(contributions().filter(c => c.menu === "view" || c.menu === "webApp"), changedId);
 }
 let lastAccount = "";
 const accountKey = (key: AccountKey | null) => JSON.stringify([key?.providerId, key?.uuid]);
@@ -156,6 +177,13 @@ function permissionList(m: Manifest, includeCommands = true): string {
   for (const c of includeCommands ? m.contributes.commands : []) {
     if (c.exportTo?.length) grants.push(`<li>${esc(c.command)} · ${tr("允许以下扩展请求调用")} · ${esc(c.exportTo.join(", "))}</li>`);
   }
+  if (m.permissions.includes("net.http")) {
+    for (const origin of m.httpOrigins) grants.push(`<li><code>${esc(origin)}</code></li>`);
+  }
+  if (includeCommands) for (const task of m.contributes.tasks) {
+    const interval = task.intervalSeconds ? t("每 {0} 秒", task.intervalSeconds) : t("按需调度");
+    grants.push(`<li>${tr("后台任务")} · ${esc(task.title)} · ${esc(interval)} ${esc(task.events.join(", "))}</li>`);
+  }
   return m.permissions.length || grants.length
     ? `<ul class="wb-perms">${m.permissions.map(p => `<li>${tr(permissions[p] ?? p)}</li>`).join("")}${grants.join("")}</ul>`
     : `<div class="modal-hint">${tr("无需其他权限")}</div>`;
@@ -171,6 +199,20 @@ function commandList(items: Command[]): string {
     : action("run", c.title + (c.keybinding ? "  " + c.keybinding : ""), c.command)).join("");
 }
 
+function taskList(item: Installed) {
+  return item.tasks.map(task => {
+    const title = item.manifest.contributes.tasks.find(t => t.id === task.id)?.title ?? task.id;
+    const id = item.manifest.id + "." + task.id;
+    return `<div class="wb-actions"><strong>${esc(title)}</strong><span>${tr("已运行 {0} 次", task.runs)}</span>
+        ${task.lastMs ? "<small>" + tr("上次运行") + " " + esc(new Date(task.lastMs).toLocaleString()) + "</small>" : ""}
+        ${task.nextMs ? "<small>" + tr("下次运行") + " " + esc(new Date(task.nextMs).toLocaleString()) + "</small>" : ""}
+        ${task.paused ? "" : action("runTask", t("立即运行"), id)}
+        ${action(task.paused ? "resumeTask" : "pauseTask", t(task.paused ? "恢复任务" : "暂停任务"), id)}
+        ${task.error ? '<span role="alert">' + esc(task.error) + "</span>" : ""}
+      </div>`;
+  }).join("");
+}
+
 function card(item: Installed): string {
   const { manifest: m, enabled, active, error } = item;
   const state = !enabled ? "已停用" : error ? "执行失败" : active ? "运行中" : "按需激活";
@@ -184,6 +226,7 @@ function card(item: Installed): string {
       <pre class="wb-output">${esc(item.lastEvent.title ?? "")} ${esc(item.lastEvent.text)}</pre></details>` : ""}
     ${error ? `<div class="update-error-box">${esc(error)}</div>` : ""}
     ${enabled ? `<div class="wb-actions">${commandList(m.contributes.commands)}</div>` : ""}
+    ${enabled ? taskList(item) : ""}
     <div class="wb-actions wb-controls">
       ${action("toggle", t(enabled ? "停用" : "启用"), m.id)}
       ${enabled ? action("reload", t("重新加载"), m.id) : ""}
@@ -227,7 +270,7 @@ export class WorkbenchView {
   }
 
   private async update(req: {op: string; id?: string; [key:string]: unknown}) {
-    const changed = req.op === "install" && this.page.kind === "review" ? this.page.preview.manifest.id : req.id;
+    const changed = req.op === "runTask" || req.op === "pauseTask" ? undefined : req.op === "install" && this.page.kind === "review" ? this.page.preview.manifest.id : req.id;
     sync(await request<Snapshot>(req), changed);
     this.draft = undefined;
     this.page = { kind: "manage" };
@@ -244,7 +287,7 @@ export class WorkbenchView {
     const c = contributions().find(item => item.command === command);
     const p = this.page;
     if (!c) return;
-    if (c.menu === "view") {
+    if (c.menu === "view" || c.menu === "webApp") {
       if (this.openPage) return this.openPage(command);
       this.page = { kind: "view", command };
       this.repaint();
@@ -299,6 +342,8 @@ export class WorkbenchView {
             ${!lab || lab.manifest.version === "1.0.0" ? action("demo", t(lab ? "更新示例 · 消息统计" : "试用示例 · 消息统计")) : ""}
             ${!installed.some(i => i.manifest.id === "sample.writing-desk") ? action("desk", t("试用示例 · 写作台")) : ""}
             ${!installed.some(i => i.manifest.id === "sample.snippet-shelf") ? action("shelf", t("试用示例 · 片段架")) : ""}
+            ${!installed.some(i => i.manifest.id === "sample.studio") ? action("studio", t("试用示例 · 工作日志")) : ""}
+            ${installed.some(i => i.tasks.length) ? action("back", t("刷新任务状态")) : ""}
             <input hidden type="file" accept=".json" id="wb-package">
           </div>
           <div class="plugins-scroll-list">${installed.map(card).join("") ||
@@ -318,6 +363,8 @@ export class WorkbenchView {
       case "review": {
         const m = p.preview.manifest;
         const old = installed.find(i => i.manifest.id === m.id);
+        const activation: string[] = [...m.activationEvents];
+        if (m.contributes.tasks.length) activation.push(t("后台任务"));
         const added = m.permissions.filter(p => !old?.manifest.permissions.includes(p));
         return `<div class="plugin-perm-box">
           <strong>${esc(m.name)} · v${esc(m.version)} · ${tr("本地未签名扩展")}</strong>
@@ -327,7 +374,7 @@ export class WorkbenchView {
           <strong>${tr("请求权限")}</strong>${permissionList(m)}
           <strong>${tr("新增操作")}</strong>
           ${m.contributes.commands.map(c => `<div>${tr(menus[c.menu])} · ${esc(c.title)} ${esc(c.keybinding ?? "")}</div>`).join("")}
-          <div>${tr("自动激活")} · ${esc(m.activationEvents.join(", ") || t("仅运行命令时"))}</div>
+          <div>${tr("自动激活")} · ${esc(activation.join(", ") || t("按需激活"))}</div>
           <code>SHA-256 ${esc(p.preview.digest)}</code>
           <div>${tr("请确认来源可信。扩展在独立的 QuickJS 上下文运行。")}</div>
           <div class="wb-actions">${action("install", t("确认授权并安装"), "", "primary")}</div></div>`;
@@ -350,6 +397,15 @@ export class WorkbenchView {
           <div>${action("run", t("运行工具"), p.command, "primary")}</div>`;
       case "approval": {
         const pending = p.pending;
+        if (pending.kind === "service") {
+          const actions: Record<string,string> = {
+            switchAccount: "切换账号", switchTopic: "切换单聊话题", sendMessage: "发送消息，可能消耗额度",
+            createGroup: "创建群聊", openGroup: "打开群聊", saveNote: "保存笔记（包含 ID 时覆盖原笔记）", setWorkflow: "修改群聊协作模式",
+          };
+          return `<strong>${tr(actions[pending.call.op])}</strong><div>${esc(p.id)}</div>
+            <pre class="wb-output wb-transfer" dir="ltr">${esc(JSON.stringify(pending.call, null, 2))}</pre>
+            <div>${action("approveService", t("确认并执行一次"), "", "primary")}</div>`;
+        }
         if (pending.kind === "view") {
           return `<span class="plugin-card-ver">${esc(p.id)} · ${tr("扩展交互面板，请勿输入密码或密钥")}</span>
             <strong>${esc(pending.title)}</strong>
@@ -405,7 +461,7 @@ export class WorkbenchView {
     document.querySelector<HTMLInputElement>("#wb-package")?.addEventListener("change", ev => {
       const file = (ev.currentTarget as HTMLInputElement).files?.[0];
       if (file) void this.task(async () => {
-        if (file.size > 256 * 1024) throw Error(t("扩展包超过 256 KiB"));
+        if (file.size > 2 * 1024 * 1024) throw Error(t("扩展包超过 2 MiB"));
         await this.preview(await file.text());
       });
     });
@@ -459,6 +515,15 @@ export class WorkbenchView {
           this.cancelApproval();
           return void this.refresh();
         }
+        if (op === "approveService" && p.kind === "approval" && p.pending.kind === "service") {
+          return void this.respond(p, { op });
+        }
+        if (op === "runTask" || op === "pauseTask" || op === "resumeTask") {
+          const dot = id.lastIndexOf(".");
+          const target = {id:id.slice(0,dot),task:id.slice(dot+1)};
+          return void this.task(() => this.update(op === "runTask" ? {op,...target}
+            : {op:"pauseTask",...target,paused:op === "pauseTask"}));
+        }
         if (op === "approveCommand" && p.kind === "approval" && p.pending.kind === "command") {
           return void this.respond(p, { op });
         }
@@ -469,6 +534,7 @@ export class WorkbenchView {
         if (op === "settings" && item) this.page = { kind: "settings", item, values: { ...item.settings } };
         else if (op === "remove" && item) this.page = { kind: "remove", item };
         else return void this.task(async () => {
+          if (op === "studio") await this.preview((await import("../../examples/studio.dhx.json?raw")).default);
           if (op === "shelf") await this.preview(shelf);
           if (op === "desk") await this.preview(desk);
           if (op === "demo") await this.preview(sample);
