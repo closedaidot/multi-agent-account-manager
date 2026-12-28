@@ -3752,8 +3752,15 @@ async fn reset_site_adapter_overrides(
   mgr.reset_site_adapter_overrides().await
 }
 
+pub(crate) fn is_quota_test_build() -> bool {
+  option_env!("DIEHAO_QUOTA_TEST") == Some("1")
+}
+
 #[tauri::command]
 async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+  if is_quota_test_build() {
+    return Err("定制测试版请通过 GitHub Actions 更新。".to_string());
+  }
   updater::check_for_updates(&app).await
 }
 
@@ -3762,11 +3769,17 @@ async fn download_and_install_update(
   app: AppHandle,
   request: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
+  if is_quota_test_build() {
+    return Err("定制测试版不安装官方更新。".to_string());
+  }
   updater::download_and_install_update(&app, request).await
 }
 
 #[tauri::command]
 async fn apply_frontend_hot_update(app: AppHandle) -> Result<InstallUpdateOutcome, String> {
+  if is_quota_test_build() {
+    return Err("定制测试版不应用官方热更新。".to_string());
+  }
   hot_update::apply_frontend_hot_update(&app).await
 }
 
@@ -3963,6 +3976,9 @@ fn try_forward_cue_callback_from_cli() -> bool {
   let Some(raw_url) = extract_cue_callback_arg(std::env::args().skip(1)) else {
     return false;
   };
+  if is_quota_test_build() {
+    return true;
+  }
   let Some(app_data_dir) = resolve_default_app_data_dir() else {
     return true;
   };

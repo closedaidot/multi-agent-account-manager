@@ -1,0 +1,60 @@
+name: Build custom Windows quota test
+
+on:
+  push:
+    branches: [custom/quota-layout]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 70
+    env:
+      DIEHAO_QUOTA_TEST: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Install locked frontend dependencies
+        run: npm ci --ignore-scripts
+      - name: Test quota formatting
+        run: node tests/quota-display.test.mjs
+      - name: Download and verify fixed sing-box sidecar
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'sing-box-1.12.24-windows-amd64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/SagerNet/sing-box/releases/download/v1.12.24/sing-box-1.12.24-windows-amd64.zip' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '41b9cc397ca6a0b364b3ac7abb6ce4fcc2fd925fde11b99e68441176a7014d0a') { throw 'Sidecar checksum mismatch' }
+          $unpack = Join-Path $env:RUNNER_TEMP 'sing-box-unpack'
+          Expand-Archive -LiteralPath $archive -DestinationPath $unpack
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Copy-Item -LiteralPath (Join-Path $unpack 'sing-box-1.12.24-windows-amd64/sing-box.exe') -Destination 'src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe'
+      - name: Prepare Rust target
+        run: rustup target add x86_64-pc-windows-msvc
+      - name: Build isolated portable executable
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.quota-test.conf.json --ci
+      - name: Test Rust quota parser
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib --target x86_64-pc-windows-msvc parses_wham_usage_windows_credits_and_dot_bucket
+      - name: Package portable files and checksums
+        shell: pwsh
+        run: |
+          git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency lockfile changed' }
+          New-Item -ItemType Directory -Path portable | Out-Null
+          Copy-Item -LiteralPath 'src-tauri/target/x86_64-pc-windows-msvc/release/multi-agent-account-manager.exe' -Destination 'portable/Diehao-Quota-Test.exe'
+          Copy-Item -LiteralPath 'src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe' -Destination 'portable/sing-box.exe'
+          'Community source test build. Separate application identifier: com.closedaidot.diehao.quota. Does not migrate original account data. Cue system callback and official automatic updates disabled. This unsigned test package is not the official application.' | Set-Content -Encoding utf8 'portable/README.txt'
+          Get-ChildItem -LiteralPath portable -Filter '*.exe' | ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii 'portable/SHA256SUMS.txt'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: diehao-quota-test-windows-x64
+          path: portable/
+          if-no-files-found: error
+          retention-days: 7

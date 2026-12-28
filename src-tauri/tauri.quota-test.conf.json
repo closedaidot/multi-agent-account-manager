@@ -1,0 +1,10 @@
+{
+  "productName": "叠号额度定制测试版",
+  "identifier": "com.closedaidot.diehao.quota",
+  "bundle": {
+    "active": false,
+    "externalBin": [
+      "binaries/sing-box"
+    ]
+  }
+}

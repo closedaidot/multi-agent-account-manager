@@ -5269,6 +5269,9 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
 
 #[cfg(windows)]
 fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
+  if crate::is_quota_test_build() {
+    return Err("定制测试版不注册 Cue 系统回调，避免覆盖正式版。".to_string());
+  }
   use std::os::windows::process::CommandExt;
 
   const CREATE_NO_WINDOW: u32 = 0x0800_0000;
