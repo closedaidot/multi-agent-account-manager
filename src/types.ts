@@ -410,6 +410,10 @@ export interface QuotaDetail {
   extraValue: string | null;
   extraSubtext: string | null;
   extraUsedPercent: number | null;
+  gptRemaining?: {
+    fiveHourPercent: number | null;
+    weekPercent: number | null;
+  } | null;
 }
 
 export interface SubscriptionNode {

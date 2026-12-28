@@ -916,6 +916,13 @@ pub struct AccountKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct GptQuotaRemaining {
+  pub five_hour_percent: Option<u8>,
+  pub week_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct QuotaDetail {
   #[serde(default)]
   pub plan_label: String,
@@ -933,6 +940,8 @@ pub struct QuotaDetail {
   pub extra_subtext: Option<String>,
   #[serde(default)]
   pub extra_used_percent: Option<u8>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gpt_remaining: Option<GptQuotaRemaining>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -1,5 +1,5 @@
 use crate::protocol_client::{build_protocol_http_client, ProtocolOutcome, ProtocolReply, SubmissionCheckpoint};
-use crate::storage::{GroupMediaAttachment, QuotaDetail};
+use crate::storage::{GptQuotaRemaining, GroupMediaAttachment, QuotaDetail};
 use base64::Engine as _;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -2961,6 +2961,7 @@ pub fn format_dot_quota(plan_type: Option<&str>) -> (Option<String>, Option<Quot
     extra_value: None,
     extra_subtext: None,
     extra_used_percent: None,
+    gpt_remaining: None,
   };
   (Some(summary), Some(detail))
 }
@@ -3057,7 +3058,26 @@ fn format_dot_reset_text(reset_after_seconds: Option<i64>, reset_at: Option<i64>
   }
 }
 
+fn parse_gpt_remaining(val: &Value) -> Option<GptQuotaRemaining> {
+  let limit = val.get("rate_limit")?;
+  let mut remaining = GptQuotaRemaining::default();
+  for win in [limit.get("primary_window"), limit.get("secondary_window")].into_iter().flatten() {
+    let Some(used) = parse_u8_percent(win.get("used_percent")) else { continue };
+    match win.get("limit_window_seconds").and_then(Value::as_u64) {
+      Some(18_000) => remaining.five_hour_percent = Some(100 - used),
+      Some(604_800) => remaining.week_percent = Some(100 - used),
+      _ => {}
+    }
+  }
+  if remaining.five_hour_percent.is_some() || remaining.week_percent.is_some() {
+    Some(remaining)
+  } else {
+    None
+  }
+}
+
 pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Option<DotQuotaSnapshot> {
+  let gpt_remaining = parse_gpt_remaining(val);
   let plan_raw = non_empty_str(val.get("plan_type")).or_else(|| {
     fallback_plan_type
       .map(str::trim)
@@ -3241,6 +3261,7 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
         extra_value,
         extra_subtext,
         extra_used_percent,
+        gpt_remaining,
       }),
     });
   }
@@ -3277,6 +3298,7 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
         extra_value: credits_note.clone(),
         extra_subtext: None,
         extra_used_percent: credits_note.as_ref().map(|_| 0),
+        gpt_remaining,
       }),
     });
   }
@@ -3298,12 +3320,16 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
         extra_value: None,
         extra_subtext: None,
         extra_used_percent: None,
+        gpt_remaining,
       }),
     });
   }
 
-  if plan_raw.is_some() {
-    let (summary, detail) = format_dot_quota(plan_raw.as_deref());
+  if plan_raw.is_some() || gpt_remaining.is_some() {
+    let (summary, mut detail) = format_dot_quota(plan_raw.as_deref());
+    if let Some(ref mut detail) = detail {
+      detail.gpt_remaining = gpt_remaining;
+    }
     return Some(DotQuotaSnapshot {
       summary,
       remaining_percent: None,
@@ -5046,6 +5072,10 @@ mod tests {
     assert_eq!(snap.summary.as_deref(), Some("Plus · Dot"));
     let detail = snap.detail.expect("quota detail");
     assert_eq!(detail.plan_used_percent, None);
+    assert_eq!(detail.gpt_remaining, Some(GptQuotaRemaining {
+      five_hour_percent: Some(0),
+      week_percent: Some(65),
+    }));
     assert!(detail.plan_subtext.as_deref().is_some_and(|s| !s.contains("重置")));
 
     let limited = serde_json::json!({
@@ -5068,7 +5098,9 @@ mod tests {
     let lim_snap = parse_dot_wham_usage(&limited, None).expect("limited quota");
     assert_eq!(lim_snap.remaining_percent, Some(0));
     assert_eq!(lim_snap.summary.as_deref(), Some("Free · 已限额"));
-    assert_eq!(lim_snap.detail.unwrap().plan_used_percent, Some(100));
+    let limited_detail = lim_snap.detail.unwrap();
+    assert_eq!(limited_detail.plan_used_percent, Some(100));
+    assert_eq!(limited_detail.gpt_remaining, None);
 
     let dot_bucket = serde_json::json!({
       "plan_type": "pro",
@@ -5104,6 +5136,10 @@ mod tests {
     let aeon_detail = aeon_snap.detail.expect("aeon detail");
     assert_eq!(aeon_detail.plan_label, "Pro · 今日");
     assert_eq!(aeon_detail.plan_used_percent, Some(42));
+    assert_eq!(aeon_detail.gpt_remaining, Some(GptQuotaRemaining {
+      five_hour_percent: Some(0),
+      week_percent: None,
+    }));
     assert_eq!(aeon_detail.extra_label.as_deref(), Some("Credits"));
     assert_eq!(aeon_detail.extra_value.as_deref(), Some("18.50"));
 

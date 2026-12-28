@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { compactExtraBalance, displayRemainingPercent } from "./quota-display";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
@@ -4551,6 +4552,24 @@ function buildSidebarQuotaSummary(
 
   const resetText = formatCompactSidebarReset(d?.planSubtext ?? null);
 
+  // Muse shows the actual unused top-up balance when it was reported.
+  if (acc.providerId === "muse" && d && typeof d.planUsedPercent === "number") {
+    const usedPct = Math.max(0, Math.min(100, d.planUsedPercent));
+    const hasExtra = Boolean(d.extraLabel || d.extraValue || d.extraUsedPercent !== null);
+    const parsed = splitQuotaValue(d.extraValue ?? "");
+    const balance = compactExtraBalance(parsed.note ?? parsed.main);
+    const extra = hasExtra ? (balance === null ? t("+额外") : t("+额外{0}", balance)) : "";
+    const baseText = t("已用 {0}%", usedPct);
+    return {
+      tone,
+      barPct: usedPct,
+      wideText: [baseText, extra].filter(Boolean).join(" "),
+      narrowText: [String(usedPct) + "%", extra].filter(Boolean).join(" "),
+      resetText,
+      title: [acc.quotaText ? tBackend(acc.quotaText) : baseText, d.extraValue ? tBackend(d.extraValue) : "", d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
+    };
+  }
+
   if (tone === "limited") {
     const limitedLabel =
       quotaState.label && quotaState.label !== t("用尽") ? quotaState.label : t("已限额");
@@ -4664,15 +4683,19 @@ function buildSidebarQuotaSummary(
   };
 }
 
-function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummary | null): string {
+function renderSidebarQuotaReset(summary: SidebarQuotaSummary | null): string {
+  return summary?.resetText
+    ? '<span class="wx-quota-reset" title="' + escapeHtml(summary.resetText) + '">' + escapeHtml(summary.resetText) + '</span>'
+    : "";
+}
+
+function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummary | null, showReset = true): string {
   if (!summary) return "";
   const barHtml =
     summary.barPct !== null
       ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
       : "";
-  const resetHtml = summary.resetText
-    ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
-    : "";
+  const resetHtml = showReset ? renderSidebarQuotaReset(summary) : "";
   return `
     <div class="wx-quota-strip ${summary.tone}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}">
       ${barHtml}
@@ -7906,12 +7929,17 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
             </div>
             <div class="wx-chat-sub">
               <span class="wx-chat-preview ${presence.state === "limited" || pageErrInfo.isProxyError ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
+              ${renderSidebarQuotaReset(sidebarQuota)}
               <span class="wx-chat-sub-ops">
                 <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${pinned ? t("已置顶") : t("置顶")}</button>
                 <button class="wx-chat-del-btn ${presence.state === "offline" ? "always-show" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>
               </span>
             </div>
-            ${renderSidebarQuotaStrip(acc, sidebarQuota)}
+            ${renderSidebarQuotaStrip(acc, sidebarQuota, false)}
+            ${acc.providerId === "dot" && acc.quotaDetail && presence.state !== "offline"
+              ? '<div class="wx-quota-strip wx-gpt-quota" title="' + tHtml("GPT 独立的 Work/Codex 额度（不影响 Dot 自身额度）") + '"><span class="wx-quota-text">' +
+                tHtml("GPT 5h余 {0} · 周余 {1}", displayRemainingPercent(acc.quotaDetail.gptRemaining?.fiveHourPercent), displayRemainingPercent(acc.quotaDetail.gptRemaining?.weekPercent)) + '</span></div>'
+              : ""}
           </div>
         </div>
       `,

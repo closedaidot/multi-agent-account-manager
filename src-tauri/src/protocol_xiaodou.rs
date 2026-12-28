@@ -1536,6 +1536,7 @@ pub fn parse_quota_summary(
     extra_value,
     extra_subtext: None,
     extra_used_percent: extra_pct,
+    gpt_remaining: None,
   });
 
   (quota_text, computed_pct, detail)

@@ -526,6 +526,7 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     extra_value,
     extra_subtext,
     extra_used_percent,
+    gpt_remaining: None,
   };
   Some((Some(plan_value), rem_pct, detail))
 }

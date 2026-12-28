@@ -803,6 +803,7 @@
       extra_value: None,
       extra_subtext: None,
       extra_used_percent: None,
+      gpt_remaining: None,
     });
     let eval_healthy = evaluate_account_quota(&muse_healthy);
     assert!(!eval_healthy.depleted);
@@ -824,6 +825,7 @@
       extra_value: Some("剩余 70%".to_string()),
       extra_subtext: None,
       extra_used_percent: Some(30),
+      gpt_remaining: None,
     });
     let eval_extra = evaluate_account_quota(&muse_using_extra);
     assert!(!eval_extra.depleted);
@@ -844,6 +846,7 @@
       extra_value: Some("已满".to_string()),
       extra_subtext: None,
       extra_used_percent: Some(100),
+      gpt_remaining: None,
     });
     let eval_hark = evaluate_account_quota(&hark_monthly_full);
     assert!(eval_hark.depleted);

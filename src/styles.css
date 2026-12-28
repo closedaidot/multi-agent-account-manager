@@ -19079,3 +19079,7 @@ html[data-theme="dark"] .pool-warn-hint {
   border-color: rgba(248, 113, 113, 0.32);
   background: rgba(239, 68, 68, 0.1);
 }
+
+/* Keep reset beside the desktop preview, leaving the entire quota row for numbers. */
+.wx-desktop .wx-chat-sub .wx-quota-reset { flex-shrink: 0; max-width: 55%; }
+.wx-desktop .wx-gpt-quota .wx-quota-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
