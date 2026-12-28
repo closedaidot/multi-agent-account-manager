@@ -1,0 +1,10 @@
+{
+  "productName": "叠号定制版",
+  "identifier": "com.ldjx.accountmanager",
+  "bundle": {
+    "active": false,
+    "externalBin": [
+      "binaries/sing-box"
+    ]
+  }
+}

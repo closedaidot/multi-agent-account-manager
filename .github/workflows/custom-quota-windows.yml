@@ -1,4 +1,4 @@
-name: Build custom Windows quota test
+name: Build custom Windows quota
 
 on:
   push:
@@ -13,7 +13,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 70
     env:
-      DIEHAO_QUOTA_TEST: '1'
+      DIEHAO_CUSTOM_BUILD: '1'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -38,8 +38,8 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $unpack 'sing-box-1.12.24-windows-amd64/sing-box.exe') -Destination 'src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe'
       - name: Prepare Rust target
         run: rustup target add x86_64-pc-windows-msvc
-      - name: Build isolated portable executable
-        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.quota-test.conf.json --ci
+      - name: Build local-data-compatible portable executable
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.quota-local.conf.json --ci
       - name: Test Rust quota parser
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib --target x86_64-pc-windows-msvc parses_wham_usage_windows_credits_and_dot_bucket
       - name: Package portable files and checksums
@@ -48,13 +48,13 @@ jobs:
           git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
           if ($LASTEXITCODE -ne 0) { throw 'Dependency lockfile changed' }
           New-Item -ItemType Directory -Path portable | Out-Null
-          Copy-Item -LiteralPath 'src-tauri/target/x86_64-pc-windows-msvc/release/multi-agent-account-manager.exe' -Destination 'portable/Diehao-Quota-Test.exe'
+          Copy-Item -LiteralPath 'src-tauri/target/x86_64-pc-windows-msvc/release/multi-agent-account-manager.exe' -Destination 'portable/multi-agent-account-manager.exe'
           Copy-Item -LiteralPath 'src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe' -Destination 'portable/sing-box.exe'
-          'Community source test build. Separate application identifier: com.closedaidot.diehao.quota. Does not migrate original account data. Cue system callback and official automatic updates disabled. This unsigned test package is not the official application.' | Set-Content -Encoding utf8 'portable/README.txt'
+          'Community custom build, same application identifier com.ldjx.accountmanager as official 0.9.15. Close both apps and back up original files and app data before replacing. Official application and frontend hot updates are disabled for this custom build; use your fork build. Private Pro extensions are not included. This unsigned community package is not the original official application.' | Set-Content -Encoding utf8 'portable/README.txt'
           Get-ChildItem -LiteralPath portable -Filter '*.exe' | ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii 'portable/SHA256SUMS.txt'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: diehao-quota-test-windows-x64
+          name: diehao-quota-local-windows-x64
           path: portable/
           if-no-files-found: error
           retention-days: 7
